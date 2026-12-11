@@ -21,19 +21,12 @@ from invite_schedule import next_invite_time
 logger = logging.getLogger(__name__)
 
 SKIP_COOLDOWNS: dict[tuple[TaskType, str], timedelta] = {
-    **{
-        (TaskType.SEND_INVITE, reason): cooldown
-        for reason, cooldown in INVITE_SKIP_COOLDOWNS.items()
-    },
-    (TaskType.COMMENT_FEED_POST, "no_safe_commentable_posts"): timedelta(minutes=30),
+    (TaskType.SEND_INVITE, reason): cooldown
+    for reason, cooldown in INVITE_SKIP_COOLDOWNS.items()
 }
-AUTONOMOUS_COMMENT_FAILURE_COOLDOWN = timedelta(minutes=30)
 COMMENT_HISTORY_DAYS = 30
 COMMENT_HISTORY_RECENT_ENTRY_LIMIT = 25
 INVITE_HISTORY_RECENT_ENTRY_LIMIT = 25
-NOTIFICATION_REPLY_SCAN_INTERVAL = timedelta(minutes=30)
-# Do not start synchronous background browser work close to an invite slot.
-INVITE_BACKGROUND_GUARD = timedelta(minutes=15)
 PREFLIGHT_RETRY_DELAYS = (timedelta(minutes=30), timedelta(hours=6))
 RETRYABLE_PREFLIGHT_REASONS = frozenset({"profile_not_ready", "audience_unavailable"})
 
@@ -105,18 +98,6 @@ def build_cooldown_notification(
             f"Resume after: {until_text}"
         )
 
-    if (
-        task_type == TaskType.COMMENT_FEED_POST
-        and reason == "no_safe_commentable_posts"
-    ):
-        until_text = next_allowed.strftime("%Y-%m-%d %H:%M UTC")
-        return (
-            "<b>Feed comment temporarily blocked</b>\n"
-            "Reason: No safe commentable posts found in feed\n"
-            "Cooldown: 30 minutes\n"
-            f"Resume after: {until_text}"
-        )
-
     return None
 
 
@@ -130,18 +111,12 @@ class TaskDispatcher:
             TaskType.SEND_INVITE: 10,
             TaskType.CREATE_POST: 50,
         }
-        self.autonomous_rate_limits = {
-            TaskType.COMMENT_FEED_POST: 12,
-        }
         self.next_execution_at: dict[TaskType, datetime] = {}
         self._invite_visit_throttle_until: datetime | None = None
         self._previously_blocked: set[TaskType] = set()
         self._last_idle_log: datetime | None = None
-        self._last_notification_reply_scan: datetime | None = None
-        self._last_invite_quota_event_at: datetime | None = None
         self._logged_no_pending: bool = False
         self._init_spacing_from_db()
-        self._init_autonomous_spacing()
         self._sync_next_execution_metrics()
         self._refresh_metrics()
 
@@ -385,7 +360,6 @@ class TaskDispatcher:
                 .all()
             )
         completed = [row[0] for row in rows]
-        self._last_invite_quota_event_at = completed[0] if completed else None
         due = next_invite_time(completed, now, limit)
         cooldown = self.invite_state.get_active_cooldown(now=now)
         if cooldown:
@@ -436,20 +410,6 @@ class TaskDispatcher:
                                 f"Restored cooldown for {task_type}: ~{wait_min} min remaining"
                             )
 
-    def _init_autonomous_spacing(self):
-        """Initialize spacing for non-DB autonomous actions from local history."""
-        for task_type in self.autonomous_rate_limits.keys():
-            last_action_at = self._get_last_autonomous_execution(task_type)
-            if last_action_at:
-                interval = self.get_spacing_interval(task_type)
-                next_allowed = last_action_at + interval
-                if next_allowed > datetime.utcnow():
-                    self.next_execution_at[task_type] = next_allowed
-                    wait_min = remaining_minutes(next_allowed - datetime.utcnow())
-                    logger.info(
-                        f"Restored spacing for {task_type}: ~{wait_min} min remaining"
-                    )
-
     def _get_restored_cooldown(
         self,
         db,
@@ -499,19 +459,10 @@ class TaskDispatcher:
 
     def get_spacing_interval(self, task_type: TaskType) -> timedelta:
         """Calculate randomized spacing between tasks based on rate limit."""
-        limit = self.rate_limits.get(
-            task_type,
-            self.autonomous_rate_limits.get(task_type, 100),
-        )
+        limit = self.rate_limits[task_type]
         base_seconds = (24 * 60 * 60) / limit  # seconds per task
         randomized = base_seconds * random.uniform(0.7, 1.3)
         return timedelta(seconds=randomized)
-
-    def _get_last_autonomous_execution(self, task_type: TaskType) -> datetime | None:
-        if task_type == TaskType.COMMENT_FEED_POST:
-            timestamps = self.feed_comment_handler.get_comment_timestamps()
-            return timestamps[-1] if timestamps else None
-        return None
 
     def cleanup_zombie_tasks(self):
         """Hold interrupted invitations; only other task types can safely be reset here."""
@@ -658,66 +609,6 @@ class TaskDispatcher:
         if notification:
             send_notification(notification)
 
-    def can_run_autonomous_comment(self) -> bool:
-        """Return whether an autonomous feed comment action is currently allowed."""
-        if not os.getenv("OPENROUTER_API_KEY"):
-            self.metrics.set_autonomous_comment_allowed(False)
-            return False
-
-        if not self._background_window_open():
-            self.metrics.set_autonomous_comment_allowed(False)
-            return False
-
-        task_type = TaskType.COMMENT_FEED_POST
-        next_allowed = self.next_execution_at.get(task_type)
-        if next_allowed and datetime.utcnow() < next_allowed:
-            self.metrics.set_autonomous_comment_allowed(False)
-            return False
-
-        last_24h = datetime.utcnow() - timedelta(hours=24)
-        timestamps = self.feed_comment_handler.get_comment_timestamps()
-        recent = [ts for ts in timestamps if ts >= last_24h]
-        limit = self.autonomous_rate_limits[task_type]
-        if len(recent) >= limit:
-            self.next_execution_at[task_type] = min(recent) + timedelta(hours=24)
-            self._sync_next_execution_metrics()
-            self.metrics.set_autonomous_comment_allowed(False)
-            return False
-
-        self.metrics.set_autonomous_comment_allowed(True)
-        return True
-
-    def maybe_run_autonomous_comment(self) -> bool:
-        """Run a feed comment action directly when no DB-backed task is runnable."""
-        if not self.can_run_autonomous_comment():
-            return False
-
-        self._prepare_browser_work()
-        logger.info("Executing autonomous feed comment action")
-        started_at = time.monotonic()
-        outcome = "completed"
-        try:
-            self.feed_comment_handler.run({})
-            self.schedule_next_execution(TaskType.COMMENT_FEED_POST)
-        except TaskSkippedException as e:
-            logger.info(f"Autonomous feed comment skipped: {e.reason}")
-            self.schedule_skip_cooldown(TaskType.COMMENT_FEED_POST, e.reason)
-            outcome = "skipped"
-        except Exception as e:
-            logger.error(f"Autonomous feed comment failed: {e}")
-            self.next_execution_at[TaskType.COMMENT_FEED_POST] = (
-                datetime.utcnow() + AUTONOMOUS_COMMENT_FAILURE_COOLDOWN
-            )
-            self._sync_next_execution_metrics()
-            outcome = "failed"
-        self._sync_comment_history_metrics()
-        self.metrics.observe_task(
-            TaskType.COMMENT_FEED_POST.value,
-            outcome,
-            time.monotonic() - started_at,
-        )
-        return True
-
     @staticmethod
     def _first_pending_deadline(db, task_type):
         pending = db.query(Task.not_before).filter(
@@ -728,57 +619,6 @@ class TaskDispatcher:
         if head is not None and head.not_before is not None:
             return pending.filter(Task.not_before.is_(None)).first() or head
         return head
-
-    def _next_pending_invite_at(self, now: datetime) -> datetime | None:
-        with SessionLocal() as db:
-            pending = self._first_pending_deadline(db, TaskType.SEND_INVITE)
-        if pending is None:
-            return None
-        due = max(now, pending[0] or now, self._refresh_invite_schedule(now=now))
-        if self._invite_visit_throttle_until:
-            due = max(due, self._invite_visit_throttle_until)
-        return due
-
-    def _background_window_open(self) -> bool:
-        now = datetime.utcnow()
-        due = self._next_pending_invite_at(now)
-        return due is None or due - now >= INVITE_BACKGROUND_GUARD
-
-    def _maybe_scan_notification_replies(self) -> bool:
-        now = datetime.utcnow()
-        if (
-            self._last_notification_reply_scan is not None
-            and now - self._last_notification_reply_scan
-            < NOTIFICATION_REPLY_SCAN_INTERVAL
-        ):
-            return False
-        with SessionLocal() as db:
-            limit = self.rate_limits[TaskType.SEND_INVITE]
-            recent_count = self._invite_quota_events(db, now).limit(limit).count()
-        if recent_count >= limit:
-            return False
-        if self.invite_state.get_active_cooldown(now=now):
-            return False
-        due = self._next_pending_invite_at(now)
-        if due is not None and due - now < INVITE_BACKGROUND_GUARD:
-            return False
-        # Move the old once-per-invite scan into idle time, without multiplying
-        # profile visits just because the worker has a large pending backlog.
-        if (
-            due is not None
-            and self._last_invite_quota_event_at
-            and self._last_notification_reply_scan
-            and self._last_notification_reply_scan >= self._last_invite_quota_event_at
-        ):
-            return False
-        self._prepare_browser_work()
-        self._last_notification_reply_scan = now
-        try:
-            self.notification_reply_invite_scanner.run({})
-            self._sync_notification_reply_invite_metrics()
-        except Exception as exc:
-            logger.warning("Notification reply invite scan failed: %s", exc)
-        return True
 
     @staticmethod
     def _completed_quota_reached(db, task_type, since, limit):
@@ -909,13 +749,6 @@ class TaskDispatcher:
                     task_to_run = query.filter(Task.type.in_(runnable_types)).first()
 
             if not task_to_run:
-                if self._maybe_scan_notification_replies():
-                    return
-                if self.maybe_run_autonomous_comment():
-                    self._last_idle_log = None
-                    self._logged_no_pending = False
-                    return
-
                 now = datetime.utcnow()
 
                 # Log "no pending tasks" once when queue is empty

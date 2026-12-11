@@ -6,11 +6,12 @@ This file gives coding agents working in this repository the minimum context the
 
 Connection Machine is a LinkedIn automation worker built around a persistent browser session, a SQLite-backed task queue, and OpenRouter-powered text generation.
 
-Today the codebase supports three practical automation flows:
+The worker runs queued database tasks only:
 
-- Sending LinkedIn connection requests from queued database tasks
-- Creating LinkedIn posts from queued database tasks
-- Generating feed comments autonomously when the account is idle and an OpenRouter key is configured
+- Sending LinkedIn connection requests from the imported prospect list
+- Creating LinkedIn posts from queued database tasks (none are queued in normal operation)
+
+Feed comments and notification discovery no longer run on their own; their code remains reachable only through the manual debug and dry-run commands below.
 
 The worker uses the official Python Playwright client and its pinned WebKit build. Only the Python scheduler and metrics stay resident. Each poll that needs browser work gets a fresh driver and persistent context; both close before the worker sleeps, including on errors. Consecutive tasks cannot accumulate tabs or driver state across polls. This reduces idle and long-running usage, **not** the memory needed to run one page.
 
@@ -26,14 +27,14 @@ TaskDispatcher
   -> polls pending DB tasks
   -> enforces spacing and per-day limits
   -> acquire an authenticated page only for eligible work, before claiming a queued task
-  -> run invite/post handlers, notification discovery or autonomous feed comments
+  -> run invite/post handlers
   -> record outcome; drop page references and close context and driver before sleep
 ```
 
 ## Main Components
 
 - `src/main.py`: entry point, browser startup, LinkedIn auth recovery, debug CLI modes, graceful shutdown
-- `src/dispatcher.py`: polling loop, task selection, spacing windows, zombie cleanup, autonomous comment scheduling
+- `src/dispatcher.py`: polling loop, task selection, spacing windows, zombie cleanup
 - `src/db.py`: SQLAlchemy engine, `linkedin_tasks` table, enums, DB initialization
 - `src/invite_schedule.py`: deterministic rolling-quota slots and minimum invitation spacing
 - `src/tasks/invite.py`: profile visit, connect-button discovery, required-by-default AI-generated note, invitation confirmation
@@ -58,7 +59,7 @@ Current dispatcher behavior:
 
 - `send_invite` and `create_post` are handled as normal queued DB tasks
 - `comment_feed_post` DB rows are treated as legacy and cleaned up
-- feed comments now run autonomously from `TaskDispatcher.maybe_run_autonomous_comment()`
+- the dispatcher never comments on the feed or scans notifications; `--debug-feed-comment` and `--debug-notification-reply-invites` are manual only
 
 Task statuses:
 
@@ -76,9 +77,7 @@ Task statuses:
 - Interrupted `processing` invitations are held as `failed` / `invite_not_confirmed` for reconciliation, never blindly replayed; other stuck task types are reset to `pending`
 - stale pending `create_post` tasks older than one hour are deleted
 - legacy DB-backed feed-comment tasks are deleted
-- Runnable invitations take priority over other queued task types and notification scans
-- New notification scans/comments do not start within 15 minutes of a pending invitation becoming eligible; already-running synchronous actions are not forcibly interrupted
-- Notification discovery runs in available idle windows, with its existing 30-minute minimum interval. With recent invite history and a backlog, it runs at most once per quota event; it never runs during a durable invite cooldown or exhausted invite quota.
+- Runnable invitations take priority over other queued task types
 - `src/worker_watchdog.py` bounds startup and each dispatcher cycle to 15 minutes without a progress heartbeat. Untimed browser reads can otherwise stall the worker. The watchdog emits a stack and exits nonzero without waiting for browser cleanup; Docker's `restart: always` restarts the worker. It never retries an invitation; startup still quarantines interrupted `processing` invites.
 
 ### Invitation identity and personalization
@@ -106,26 +105,36 @@ The dispatcher preserves rolling caps while using quota-aware slots for invitati
 
 - invites: 10 quota-consuming outcomes per rolling 24 hours; confirmed requests and unresolved `invite_not_confirmed` outcomes both reserve slots conservatively
 - posts: 50 per rolling 24 hours
-- autonomous feed comments: 12 per rolling 24 hours
 
-Invitation eligibility is reconstructed from persisted quota events. When capacity is available, the worker can attempt an invite after the minimum gap of `0.7 × 24 hours / cap` (100 minutes 48 seconds at cap 10); it does not redistribute free slots against a moving oldest-event horizon. At a full quota it waits until the oldest relevant event exits the inclusive rolling window. An expiring event must release capacity, not move the deadline later. Cooldowns and profile-visit throttles still take precedence; no catch-up bursts or cap increase are allowed. Posts/comments retain `0.7x`–`1.3x` randomized spacing.
+Invitation eligibility is reconstructed from persisted quota events. When capacity is available, the worker can attempt an invite after the minimum gap of `0.7 × 24 hours / cap` (100 minutes 48 seconds at cap 10); it does not redistribute free slots against a moving oldest-event horizon. At a full quota it waits until the oldest relevant event exits the inclusive rolling window. An expiring event must release capacity, not move the deadline later. Cooldowns and profile-visit throttles still take precedence; no catch-up bursts or cap increase are allowed. Posts retain `0.7x`–`1.3x` randomized spacing.
 
 Additional cooldowns are applied for known LinkedIn skip reasons:
 
 - invite weekly limit: 7 days
 - invite withdrawal cooldown: 6 hours
-- no safe commentable feed posts: 30 minutes
-- autonomous comment hard failure: 30 minutes
 
 ## Persistence and Local State
 
 - WebKit profile: `data/connection-machine-webkit`; the legacy `data/connection-machine-chrome` profile is not read, converted or deleted
 - SQLite database: whatever `DATABASE_URL` points to
-- autonomous feed-comment history: `data/feed_comment_history.json`
+- feed-comment history from the manual debug command: `data/feed_comment_history.json`
 
 The first acquisition checks the public IP via the browser context’s request client, without navigating the login tab. Each ordinary acquisition checks authentication before a queued task is claimed; debug and auth-only commands still acquire immediately. Login uses the visible username/current-password fields and Sign in button on the first-party login route; hidden responsive copies are ignored. Persistent login cookies and local storage belong to the WebKit profile; keep it private on the worker host.
 
+A worker process submits the stored password at most once. LinkedIn answers repeated logins with a security check that only the account owner can pass. When signed out, the worker stays up, pauses browser work and rechecks the saved session hourly without a password. It sends one Telegram notice per process. It never exits into a Docker restart loop over authentication.
+
 Startup runs `init_db()` before browser activity. Existing task databases receive the `not_before` and `preflight_retries` columns plus three indexes for runnable order, earliest deferral and recent quota events. Index creation is idempotent but can hold a write lock on first upgrade: back up live state, allow disk space for the indexes, and stop the previous worker. Older workers do not honor deferred-retry deadlines. Local history files retain the same JSON schema; writes stream compact JSON to a sibling temporary file and atomically replace the previous snapshot.
+
+### Owner sign-in on artbred
+
+`utils/owner_login/` holds the sign-in helper. Install `connection-machine-login` as `/usr/local/sbin/connection-machine-login` (0700) and `session.py` as `/usr/local/lib/connection-machine-owner-login/session.py` (0600). From the owner's Mac:
+
+```sh
+ssh -S none -t -o ExitOnForwardFailure=yes -L 127.0.0.1:15909:/run/connection-machine-login/display.sock artbred /usr/local/sbin/connection-machine-login
+open vnc://127.0.0.1:15909   # second terminal, after the helper prints Ready
+```
+
+The helper stops the worker, so two browsers never share the profile. It opens a headed WebKit on a private VNC display, a Unix socket reached only through SSH with a temporary viewing password. The owner signs in and passes any security check there. The helper then reopens the profile headless through the worker's own check. Only when that check passes does it start the worker again. `connection-machine-login --verify` runs only that check. It never takes or copies passwords or cookies.
 
 ### Migrating an existing worker
 
@@ -198,7 +207,7 @@ Required for a normal worker run:
 
 Optional but important:
 
-- `OPENROUTER_API_KEY`: enables profile parsing (personalization and the audience filter), AI-generated invite notes, connect-action detection, and autonomous feed comments
+- `OPENROUTER_API_KEY`: enables profile parsing (personalization and the audience filter), AI-generated invite notes, connect-action detection, and the manual feed-comment commands
 - `LLM_MODEL`: OpenRouter model slug used by every LLM module. Defaults to `google/gemini-3.7-flash`
 - `LLM_MODEL_CONNECTION_MESSAGE`, `LLM_MODEL_REFINE_TEXT`, `LLM_MODEL_FEED_COMMENT`, `LLM_MODEL_CONNECT_ACTION`, `LLM_MODEL_PROFILE_PARSE`: per-module overrides. Each falls back to `LLM_MODEL`, then to the built-in default
 - `HEADLESS`: browser visibility toggle. Defaults to `true`
@@ -212,7 +221,6 @@ Optional but important:
 Behavior notes:
 
 - default personalized invite tasks and the audience filter require `OPENROUTER_API_KEY`; without it they defer and then fail before Connect rather than sending without a note or unchecked counts. Explicit no-note tasks with the audience filter disabled can still use deterministic Connect discovery without the key.
-- autonomous feed comments require `OPENROUTER_API_KEY`
 - model selection is resolved per request in `src/llm.py:resolve_model`, so changing `LLM_MODEL*` only needs a worker restart
 - `LLM_MODEL_CONNECT_ACTION` must name a vision-capable model; that module sends a screenshot
 - notifications are silently skipped unless all three Telegram-related variables are set
@@ -291,4 +299,3 @@ When changing this codebase:
 - `DATABASE_URL` must be set or imports from `src/db.py` will fail immediately
 - after a Playwright upgrade, install its matching WebKit build or rebuild the container; there is no system-browser fallback
 - LinkedIn auth can land on `/checkpoint`; that is treated as not authenticated
-- autonomous comments are intentionally disabled when no OpenRouter key is present

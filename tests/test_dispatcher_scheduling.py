@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -199,43 +199,48 @@ class DispatcherSchedulingTests(unittest.TestCase):
                 self.assertEqual(self.row(task).status, TaskStatus.PENDING)
                 self.assertEqual(self.actions, [])
 
-    def test_worker_releases_each_browser_poll_even_on_reauth_failure(self):
+    def test_signed_out_worker_pauses_and_submits_the_password_once(self):
         invite = self.add_task()
         post = self.add_task("post", task_type=TaskType.CREATE_POST)
         self.failures["https://www.linkedin.com/in/post/"] = SessionExpiredException()
-        pages = [object(), object()]
+        pages = [object() for _ in range(4)]
         contexts = [Mock(pages=[page]) for page in pages]
+        clock = Mock()
+        clock.monotonic.return_value = 0.0
+        launches = []
 
         with (
             patch("playwright.sync_api.sync_playwright") as start,
-            patch.object(main, "check_ip") as check_ip,
-            patch.object(main, "authenticate", side_effect=[None, None, RuntimeError("reauth")]) as auth,
+            patch.object(main, "check_ip"),
+            patch.object(main, "check_linkedin_auth", side_effect=[True, True, False, False, False]),
+            patch.object(main, "login") as login,
+            patch.object(main, "send_notification") as notify,
+            patch.object(main, "time", clock),
         ):
-            driver = start.return_value
-            driver.__enter__.return_value.webkit.launch_persistent_context.side_effect = contexts
+            launch = start.return_value.__enter__.return_value.webkit.launch_persistent_context
+            launch.side_effect = contexts
 
-            def assert_released(index):
-                contexts[index].close.assert_called_once_with()
-                self.assertEqual(driver.__exit__.call_count, index + 1)
+            def wait(seconds):
+                self.assertEqual(seconds, 10)
                 self.assertIsNone(self.worker.page)
                 for handler in (
                     self.worker.feed_comment_handler, self.worker.notification_reply_invite_scanner,
                     *self.worker.handlers.values(),
                 ):
                     self.assertIsNone(handler.page)
+                launches.append(launch.call_count)
+                # One quiet idle poll inside the pause, then step past each retry deadline.
+                step = 10 if len(launches) == 2 else main.AUTH_RETRY_SECONDS
+                clock.monotonic.return_value += step
+                return len(launches) == 5
 
-            def wait(seconds):
-                self.assertEqual(seconds, 10)
-                assert_released(0)
-                return False
-
-            with self.assertRaisesRegex(RuntimeError, "reauth"):
-                self.run_worker(wait)
-            assert_released(1)
-            self.assertEqual(start.call_count, 2)
-            check_ip.assert_called_once_with(pages[0])
-            self.assertEqual(auth.call_args_list, [call(pages[0]), call(pages[1]), call(pages[1], retry_delay=60)])
-        self.assertEqual(self.action_pages, pages)
+            self.run_worker(wait)
+        self.assertEqual(launches, [1, 2, 2, 3, 4])
+        for context in contexts:
+            context.close.assert_called_once_with()
+        login.assert_called_once_with(pages[2])
+        notify.assert_called_once_with(main.SIGN_IN_NEEDED)
+        self.assertEqual(self.action_pages, pages[:2])
         self.assertEqual(self.row(invite).status, TaskStatus.COMPLETED)
         self.assertEqual(self.row(post).status, TaskStatus.PENDING)
 
@@ -266,22 +271,7 @@ class DispatcherSchedulingTests(unittest.TestCase):
         self.assertEqual(self.action_pages, [page])
         self.assertEqual(observed_status, [TaskStatus.PENDING, TaskStatus.PENDING])
 
-    def test_scan_and_comment_rebind_page_and_retry_after_login_failure(self):
-        scan, comment = object(), object()
-        acquire = Mock(
-            side_effect=[SessionExpiredException(), scan, SessionExpiredException(), comment]
-        )
-        worker = dispatch.TaskDispatcher(acquire_page=acquire)
-        for expected in ("scan", "comment"):
-            with self.assertRaises(SessionExpiredException):
-                worker.poll()
-            worker.poll()
-            self.assertEqual(self.actions[-1], expected)
-        self.assertEqual(self.action_pages, [scan, comment])
-        worker.poll()
-        self.assertEqual(acquire.call_count, 4)
-
-    def test_due_invite_precedes_older_post_and_notification_scan(self):
+    def test_due_invite_precedes_older_post(self):
         post = self.add_task(
             "post",
             task_type=TaskType.CREATE_POST,
@@ -362,24 +352,16 @@ class DispatcherSchedulingTests(unittest.TestCase):
             Clock.current + timedelta(hours=2.4),
         )
 
-    def test_background_work_is_held_for_an_imminent_invite(self):
-        self.seed_success(Clock.current - timedelta(minutes=90))
-        pending = self.add_task()
-        self.worker.poll()
-        self.assertEqual(self.row(pending).status, TaskStatus.PENDING)
-        self.assertEqual(self.actions, [])
-
-    def test_background_scan_moves_into_idle_time_without_repeating_per_slot(self):
+    def test_idle_worker_never_comments_or_scans_notifications(self):
         self.seed_success(Clock.current - timedelta(minutes=20))
         pending = self.add_task()
-        self.worker.poll()
-        self.assertEqual(self.actions, ["scan"])
-        self.assertEqual(self.row(pending).status, TaskStatus.PENDING)
-        self.worker.poll()
-        self.assertEqual(self.actions, ["scan", "comment"])
-        Clock.current += timedelta(minutes=31)
-        self.worker.poll()
-        self.assertEqual(self.actions, ["scan", "comment"])
+        acquire = Mock(side_effect=AssertionError("Idle worker opened a browser"))
+        worker = dispatch.TaskDispatcher(acquire_page=acquire)
+        for _ in range(3):
+            worker.poll()
+            Clock.current += timedelta(minutes=31)
+        acquire.assert_not_called()
+        self.assertEqual(self.actions, [])
         self.assertEqual(self.row(pending).status, TaskStatus.PENDING)
 
     def test_preflight_retry_is_durable_and_does_not_block_other_candidates(self):

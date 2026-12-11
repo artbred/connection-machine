@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Owner-only LinkedIn sign-in for the Connection Machine worker on artbred.
+# Install: this file as /usr/local/sbin/connection-machine-login (0700) and session.py as
+# /usr/local/lib/connection-machine-owner-login/session.py (0600).
+#
+# From the Mac (leave it open):
+#   ssh -S none -t -o ExitOnForwardFailure=yes \
+#     -L 127.0.0.1:15909:/run/connection-machine-login/display.sock artbred connection-machine-login
+# then `open vnc://127.0.0.1:15909` and sign in. The display is a private Unix socket reached
+# only through SSH. `connection-machine-login --verify` only checks the saved session.
+set -euo pipefail
+umask 077
+app=compose-transmit-mobile-alarm-8k4jsg
+image=$app-connection-machine:latest
+helper=connection-machine-owner-login:latest
+lib=/usr/local/lib/connection-machine-owner-login
+mode=${1:-login}
+[[ $mode == login || $mode == --verify ]] || { echo 'Usage: connection-machine-login [--verify]' >&2; exit 2; }
+exec 9>/run/connection-machine-owner-login.lock
+flock -n 9 || { echo 'Another sign-in session is active.' >&2; exit 1; }
+
+worker=$(docker ps -aq --filter "label=com.docker.compose.project=$app" --filter label=com.docker.compose.service=connection-machine)
+[[ $worker =~ ^[0-9a-f]+$ ]] || { echo 'Expected exactly one worker container.' >&2; exit 1; }
+profile=$(docker volume inspect -f '{{.Mountpoint}}' connection-machine-data)/connection-machine-webkit
+dir=/run/connection-machine-login
+name=cm-owner-login-$$
+cleanup() { docker rm -f "$name" >/dev/null 2>&1 || :; rm -rf -- "$dir"; }
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+
+# Two browsers must never share the profile.
+if [[ $(docker inspect -f '{{.State.Running}}' "$worker") == true ]]; then
+  echo 'Stopping the worker so only one browser uses the LinkedIn profile...'
+  docker stop -t 90 "$worker" >/dev/null
+fi
+install -d -m 700 "$dir" "$profile"
+args=(--rm --init --name "$name" --dns 1.1.1.1 --shm-size=1g --security-opt=no-new-privileges --cap-drop=ALL
+  --mount "type=bind,src=$profile,dst=/app/data/connection-machine-webkit"
+  --mount "type=bind,src=$lib/session.py,dst=/run/session.py,readonly"
+  -e DATABASE_URL=sqlite:///:memory: -e PYTHONPATH=/app/src -e METRICS_ENABLED=false -e PYTHON_DOTENV_DISABLED=1)
+
+if [[ $mode == login ]]; then
+  echo 'Preparing the sign-in browser...'
+  docker build -q -t "$helper" - >/dev/null <<EOF
+FROM $image
+RUN apt-get update && apt-get install -y --no-install-recommends tigervnc-standalone-server tigervnc-tools xauth \
+ && rm -rf /var/lib/apt/lists/*
+EOF
+  echo 'Choose a temporary 8-character Screen Sharing password (letters/digits, NOT your LinkedIn or server password).'
+  IFS= read -rs -p 'Temporary viewing password: ' pw </dev/tty; echo
+  [[ $pw =~ ^[a-zA-Z0-9]{8}$ ]] || { echo 'Use exactly eight letters or digits.' >&2; exit 2; }
+  printf '%s\n' "$pw" | docker run --rm -i --network=none --entrypoint tigervncpasswd "$helper" -f >"$dir/passwd"
+  unset pw
+  docker run "${args[@]}" --mount "type=bind,src=$dir,dst=/bridge" -e DISPLAY=:9 -e XAUTHORITY=/tmp/cm-display-authority \
+    -e GDK_BACKEND=x11 -e GSK_RENDERER=cairo -e GTK_A11Y=none -e GDK_DISABLE=gl,vulkan -e WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+    -e LIBGL_ALWAYS_SOFTWARE=1 -e WEBKIT_DISABLE_COMPOSITING_MODE=1 --entrypoint bash "$helper" -ec '
+    umask 077; touch "$XAUTHORITY"; python -c "import secrets; print(\"add :9 .\", secrets.token_hex(16))" | xauth -q
+    Xtigervnc :9 -auth "$XAUTHORITY" -nolisten tcp -geometry 1200x840 -depth 24 -rfbport -1 -rfbunixpath /bridge/display.sock \
+      -rfbunixmode 0600 -SecurityTypes VncAuth -PasswordFile /bridge/passwd -AcceptCutText=0 -SendCutText=0 -SendPrimary=0 \
+      -SetPrimary=0 -desktop "LinkedIn sign-in on artbred" >/tmp/display.log 2>&1 & server=$!
+    for n in {1..100}; do [[ -S /tmp/.X11-unix/X9 && -S /bridge/display.sock ]] && break; kill -0 "$server" || { tail -10 /tmp/display.log; exit 1; }; sleep .1; done
+    test -S /bridge/display.sock
+    exec timeout -k 5 17m python -u /run/session.py login'
+fi
+
+if ! docker run "${args[@]}" --entrypoint timeout "$image" -k 5 90 python -u /run/session.py verify; then
+  echo 'Not signed in. The worker stays stopped; run connection-machine-login again.' >&2
+  exit 1
+fi
+docker start "$worker" >/dev/null
+echo 'Worker started.'

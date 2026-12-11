@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from contextlib import ExitStack, closing
 
 from datetime import datetime
@@ -17,6 +18,7 @@ from dispatcher import TaskDispatcher  # noqa: E402
 from db import SessionLocal, Task, TaskStatus, TaskType, init_db  # noqa: E402
 from exceptions import SessionExpiredException, TaskSkippedException  # noqa: E402
 from metrics import NoopMetrics, create_metrics  # noqa: E402
+from notifications import send_notification  # noqa: E402
 from tasks.invite import InviteTask, normalize_invite_skip_reason  # noqa: E402
 from tasks.comment import FeedCommentTask  # noqa: E402
 from tasks.post import PostTask  # noqa: E402
@@ -31,6 +33,13 @@ shutdown_event = threading.Event()
 
 # --- Configuration ---
 HEADLESS = os.getenv("HEADLESS", "true").lower() == "true"
+# Signed out: retry the saved session hourly instead of reloading LinkedIn's login page.
+AUTH_RETRY_SECONDS = 60 * 60
+SIGN_IN_NEEDED = (
+    "<b>LinkedIn sign-in needed</b>\n"
+    "Connection Machine is signed out and has paused browser work.\n"
+    "Sign in with connection-machine-login on artbred."
+)
 
 
 logging.basicConfig(
@@ -38,6 +47,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 metrics = NoopMetrics()
+
+# Member-only global navigation; LinkedIn now renders it after DOMContentLoaded.
+MEMBER_NAV = "nav a:is([href^='/mynetwork'], [href^='https://www.linkedin.com/mynetwork'])"
 
 
 def check_linkedin_auth(page):
@@ -58,22 +70,13 @@ def check_linkedin_auth(page):
             logger.info("Feed redirected away from the authenticated route")
             return False
 
-        # Check for login form
-        if page.locator("form.login__form").count() > 0:
-            logger.info("Login form detected")
+        # The feed URL alone can host a security check, so require member navigation.
+        try:
+            page.locator(MEMBER_NAV).first.wait_for(state="attached", timeout=15000)
+        except Exception:
+            logger.info("Could not verify authenticated state")
             return False
-
-        # Check for session expired message
-        if page.locator("text=session has expired").count() > 0:
-            logger.info("Session expired message detected")
-            return False
-
-        # Verify we have the authenticated nav/feed
-        if page.locator("nav").count() > 0:
-            return True
-
-        logger.info("Could not verify authenticated state")
-        return False
+        return True
     except Exception as e:
         logger.error(f"Error checking auth: {e}")
         return False
@@ -198,11 +201,7 @@ def _require_member_route(page, *paths):
     url = urlsplit(page.url)
     if (url.scheme, url.netloc) != ("https", "www.linkedin.com") or url.path.rstrip("/") not in paths:
         raise RuntimeError("Dry run did not reach the expected LinkedIn page")
-    nav = page.locator(
-        "nav a[href^='/mynetwork/']:visible, nav a[href^='/messaging/']:visible, "
-        "nav a[href^='https://www.linkedin.com/mynetwork/']:visible, "
-        "nav a[href^='https://www.linkedin.com/messaging/']:visible"
-    )
+    nav = page.locator(f"{MEMBER_NAV}:visible")
     if not nav.count():
         raise RuntimeError("Dry run could not verify signed-in member navigation")
 
@@ -312,22 +311,6 @@ def run_notification_reply_invite_task(
     NotificationReplyInviteScanner(page).mark_task_status(task_id, "completed")
 
 
-def authenticate(page, *, retry_delay=5):
-    for attempt in range(6):
-        if shutdown_event.is_set():
-            raise InterruptedError("Worker is shutting down")
-        authenticated = check_linkedin_auth(page)
-        metrics.set_linkedin_authenticated(authenticated)
-        if authenticated:
-            metrics.mark_login_success()
-            return
-        if attempt < 5:
-            metrics.inc_login_attempts()
-            login(page)
-            shutdown_event.wait(retry_delay)
-    raise RuntimeError("Failed to authenticate to LinkedIn after 5 attempts")
-
-
 class BrowserSession:
     """One WebKit page while busy; no renderer or Playwright driver while idle."""
 
@@ -336,6 +319,7 @@ class BrowserSession:
         self._resources = ExitStack()
         self.page = None
         self._checked_ip = False
+        self._password_used = False
 
     def acquire_page(self, *, existing_session_only=False):
         if self.page is None:
@@ -351,14 +335,22 @@ class BrowserSession:
             )
             self._resources.callback(context.close)
             page = context.pages[0] if context.pages else context.new_page()
-            if existing_session_only:
-                if not check_linkedin_auth(page):
+            if not existing_session_only and not self._checked_ip:
+                check_ip(page)
+                self._checked_ip = True
+            if not check_linkedin_auth(page):
+                if existing_session_only:
                     raise SessionExpiredException("Dry run requires an authenticated WebKit profile")
-            else:
-                if not self._checked_ip:
-                    check_ip(page)
-                    self._checked_ip = True
-                authenticate(page)
+                # LinkedIn answers repeated password logins with a security check only the owner can pass.
+                if self._password_used:
+                    raise SessionExpiredException("LinkedIn sign-in required")
+                self._password_used = True
+                metrics.inc_login_attempts()
+                login(page)
+                if not check_linkedin_auth(page):
+                    raise SessionExpiredException("LinkedIn sign-in required")
+            metrics.set_linkedin_authenticated(True)
+            metrics.mark_login_success()
             self.page = page
         return self.page
 
@@ -465,19 +457,24 @@ def main():
             dispatcher.cleanup_old_pending_posts()
 
             logger.info("Starting task dispatcher loop...")
+            paused_until = 0.0
             while not shutdown_event.is_set():
                 watchdog.heartbeat("dispatcher poll")
-                try:
-                    dispatcher.poll()
-                except SessionExpiredException:
-                    logger.warning("Session expired. Re-authenticating...")
-                    metrics.set_linkedin_authenticated(False)
-                    metrics.inc_reauth()
-
-                    authenticate(browser.acquire_page(), retry_delay=60)
-                finally:
-                    dispatcher.release_page()
-                    browser.close()
+                if time.monotonic() >= paused_until:
+                    try:
+                        dispatcher.poll()
+                    except SessionExpiredException as error:
+                        logger.warning(
+                            "%s; browser work paused for %d minutes.", error, AUTH_RETRY_SECONDS // 60
+                        )
+                        metrics.set_linkedin_authenticated(False)
+                        metrics.inc_reauth()
+                        if not paused_until:
+                            send_notification(SIGN_IN_NEEDED)
+                        paused_until = time.monotonic() + AUTH_RETRY_SECONDS
+                    finally:
+                        dispatcher.release_page()
+                        browser.close()
 
                 if shutdown_event.wait(10):
                     break

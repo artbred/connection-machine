@@ -31,24 +31,26 @@ class BrowserSessionTests(unittest.TestCase):
                         document.cookie='fixture_login=yes; Path=/; Max-Age=3600; Secure';
                         localStorage.setItem('owner','fixture'); location.href='/feed/'}">Sign in</button>"""
             elif route.request.url == feed:
+                # Like LinkedIn's current feed: member navigation appears after DOMContentLoaded.
                 html = """<body><script>if (document.cookie.includes('fixture_login=yes')
-                    && localStorage.owner === 'fixture') document.body.innerHTML = '<nav>Feed</nav>';
+                    && localStorage.owner === 'fixture') setTimeout(() => document.body.innerHTML =
+                    '<nav><a href="https://www.linkedin.com/mynetwork">My Network</a></nav>', 1000);
                     </script></body>"""
             else:
                 route.abort()
                 return
             route.fulfill(content_type="text/html", body=html)
 
-        authenticate = main.authenticate
+        check = main.check_linkedin_auth
 
-        def fixture_auth(page):
+        def fixture_check(page):
             page.context.route("**/*", serve)
-            authenticate(page)
+            return check(page)
 
         with (
             tempfile.TemporaryDirectory() as profile,
             patch.object(main, "check_ip"),
-            patch.object(main, "authenticate", fixture_auth),
+            patch.object(main, "check_linkedin_auth", fixture_check),
             patch.dict(os.environ, LINKEDIN_USERNAME="fixture", LINKEDIN_PASSWORD="fixture"),
         ):
             with closing(main.BrowserSession(profile)) as session:
