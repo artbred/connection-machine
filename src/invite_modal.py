@@ -15,7 +15,8 @@ from linkedin_profile import (
 if TYPE_CHECKING:
     from playwright.sync_api import Locator, ElementHandle
 
-ADD_NOTE_SELECTOR = "button[aria-label*='Add a note' i], button:has-text('Add a note')"
+# LinkedIn renders Add a note as a button or, since December 2026, a link inside the dialog.
+ADD_NOTE_SELECTOR = ":is(button, a)[aria-label*='Add a note' i], :is(button, a):has-text('Add a note')"
 INVITE_NOTE_SELECTOR = (
     "textarea#custom-message, textarea[name='message'], "
     "textarea.connect-button-send-invite__custom-message, "

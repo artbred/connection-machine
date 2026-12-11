@@ -67,6 +67,36 @@ NOTE_EDITOR = """
 <button onclick="sendInvite()">Send</button>
 """
 
+NOTE_PROMPT = """
+<div role="dialog" id="invite-dialog">
+  <h2>Add a note to your invitation?</h2>
+  <p>Personalize your invitation to Jane Prospect by adding a note.</p>
+  <button onclick="addNote()">Add a note</button>
+  <button onclick="sendInvite()">Send without a note</button>
+</div>
+"""
+# LinkedIn, December 2026: a native <dialog>, Add a note as a profile link and a
+# rich-text editor whose Send stays disabled until it holds text.
+DIALOG_2026_12 = """
+<dialog open id="invite-dialog" aria-labelledby="dialog-header">
+  <button aria-label="Dismiss"></button>
+  <h2 id="dialog-header">Add a note to your invitation?</h2>
+  <p>Personalize your invitation to Jane Prospect by adding a note.</p>
+  <a aria-disabled="false" href="https://www.linkedin.com/in/jane-prospect/"
+     onclick="addNote(); return false"><span><span>Add a note</span></span></a>
+  <button onclick="sendInvite()">Send without a note</button>
+</dialog>
+"""
+NOTE_EDITOR_2026_12 = """
+<button aria-label="Dismiss"></button>
+<h2 id="dialog-header">Add a note to your invitation</h2>
+<p>LinkedIn members are more likely to accept invitations that include a personal note.</p>
+<div contenteditable="true" role="textbox" class="tiptap ProseMirror"
+     oninput="document.querySelector('#send').disabled = !this.textContent.trim()"></div>
+<button>Cancel</button>
+<button id="send" disabled onclick="sendInvite()">Send</button>
+"""
+
 
 def fixture(dialog=DIALOG, *, already_open=True, confirm=True):
     return (
@@ -99,17 +129,9 @@ window.sendInvite = () => {
 
 
 def note_transition_fixture(
-    editor=NOTE_EDITOR, *, replace_dialog=False, already_open=True, delay_ms=0,
+    editor=NOTE_EDITOR, *, prompt=NOTE_PROMPT, replace_dialog=False, already_open=True, delay_ms=0,
     hide_during_transition=True
 ):
-    prompt = """
-<div role="dialog" id="invite-dialog">
-  <h2>Add a note to your invitation?</h2>
-  <p>Personalize your invitation to Jane Prospect by adding a note.</p>
-  <button onclick="addNote()">Add a note</button>
-  <button onclick="sendInvite()">Send without a note</button>
-</div>
-"""
     return fixture(prompt, already_open=already_open) + """
 <script>
 window.addNote = () => {
@@ -409,6 +431,15 @@ class InviteDeliveryTest(OfflineBrowserTestCase):
 
     def test_personalized_invite_survives_recipientless_note_transition(self):
         task = self.make_task(note_transition_fixture(already_open=False))
+        with patch.object(invite, "generate_connection_message", return_value=NOTE):
+            result = task.send_connection_request(TARGET)
+        self.assertEqual(result, {"status": "pending", "message": NOTE})
+        self.assertEqual([record["note"] for record in self.sent_records()], [NOTE])
+
+    def test_link_styled_add_note_in_native_dialog(self):
+        task = self.make_task(note_transition_fixture(
+            NOTE_EDITOR_2026_12, prompt=DIALOG_2026_12, already_open=False
+        ))
         with patch.object(invite, "generate_connection_message", return_value=NOTE):
             result = task.send_connection_request(TARGET)
         self.assertEqual(result, {"status": "pending", "message": NOTE})
